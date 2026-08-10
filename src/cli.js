@@ -24,6 +24,7 @@ function usage(stream = stdout) {
 function parseArguments(argv) {
   const positionals = [];
   const options = { json: false, debug: false, trace: false, maxSteps: undefined };
+
   for (let index = 0; index < argv.length; index += 1) {
     const value = argv[index];
     if (value === '--json') options.json = true;
@@ -41,8 +42,11 @@ function parseArguments(argv) {
       positionals.push(value);
     }
   }
-  if (options.maxSteps !== undefined &&
-      (!Number.isSafeInteger(options.maxSteps) || options.maxSteps <= 0)) {
+
+  if (
+    options.maxSteps !== undefined &&
+    (!Number.isSafeInteger(options.maxSteps) || options.maxSteps <= 0)
+  ) {
     throw new Error('--max-steps must be a positive safe integer');
   }
   return { positionals, options };
@@ -67,8 +71,10 @@ function isArtwork(path, source = '') {
 }
 
 function isSpeech(path, source = '') {
-  return (path.toLowerCase().endsWith('.merz') && !path.toLowerCase().endsWith('.merz.svg')) ||
-    (path === '-' && /(?:Die Regierung beginnt bei|Zum Tagesordnungspunkt|Wir brauchen jetzt)/i.test(source));
+  return (
+    (path.toLowerCase().endsWith('.merz') && !path.toLowerCase().endsWith('.merz.svg')) ||
+    (path === '-' && /(?:Die Regierung beginnt bei|Zum Tagesordnungspunkt|Wir brauchen jetzt)/i.test(source))
+  );
 }
 
 async function loadProgram(sourcePath, midiPath, { forceSpeech = false } = {}) {
@@ -142,6 +148,7 @@ async function executeProgram(program, host, options) {
         pc: vm.pc
       });
     }
+
     const instruction = vm.program.instructions[vm.pc];
     const line = instruction?.line === undefined ? '' : ` line=${instruction.line}`;
     const artOrder = instruction?.artOrder === undefined ? '' : ` art=${instruction.artOrder}`;
@@ -156,6 +163,47 @@ async function executeProgram(program, host, options) {
   return vm.snapshot(steps);
 }
 
+async function executeSource(sourcePath, options, { forceSpeech = false } = {}) {
+  const program = await loadProgram(sourcePath, undefined, { forceSpeech });
+  if (!['assembly', 'merz-speech'].includes(program.sourceType)) {
+    throw new Error('run expects Merzato Assembly or Merz speech; use art for SVG');
+  }
+  const host = new ConsoleHost({ write: !options.json });
+  const result = await executeProgram(program, host, options);
+  if (options.json) writeJson({ output: host.outputText, result });
+}
+
+async function runArt(sourcePath, midiPath, options) {
+  const program = await loadProgram(sourcePath, midiPath);
+  if (program.sourceType !== 'svg-art') throw new Error('art expects a .merz.svg source file');
+  const host = new ConsoleHost({ write: !options.json });
+  const result = await executeProgram(program, host, options);
+  if (options.json) writeJson({ output: host.outputText, score: program.score, result });
+}
+
+async function printAssembly(sourcePath) {
+  const program = await loadProgram(sourcePath);
+  if (program.sourceType === 'svg-art') throw new Error('asm expects Assembly or Merz speech source');
+  writeJson(program);
+}
+
+async function checkProgram(sourcePath, midiPath, options) {
+  const program = await loadProgram(sourcePath, midiPath);
+  const result = {
+    ok: true,
+    source: sourcePath,
+    sourceType: program.sourceType,
+    instructions: program.instructions.length,
+    labels: Object.keys(program.labels).length
+  };
+  if (options.json) writeJson(result);
+  else {
+    stdout.write(
+      `OK: ${sourcePath} (${result.sourceType}, ${result.instructions} instructions, ${result.labels} labels)\n`
+    );
+  }
+}
+
 async function main() {
   const rawArgs = process.argv.slice(2);
   if (rawArgs.length === 1 && ['--help', '-h', 'help'].includes(rawArgs[0])) {
@@ -166,59 +214,37 @@ async function main() {
     stdout.write(`${VERSION}\n`);
     return;
   }
+
   const { positionals, options } = parseArguments(rawArgs);
   const [command, sourcePath, midiPath, ...extra] = positionals;
-
   if (!command || !sourcePath || extra.length > 0) {
     usage(stderr);
     process.exitCode = 2;
     return;
   }
 
-  if (command === 'run' || command === 'speech') {
-    if (midiPath) throw new Error(`${command} accepts one source path`);
-    const program = await loadProgram(sourcePath, undefined, { forceSpeech: command === 'speech' });
-    if (!['assembly', 'merz-speech'].includes(program.sourceType)) {
-      throw new Error(`${command} expects Merzato Assembly or Merz speech; use art for SVG`);
-    }
-    const host = new ConsoleHost({ write: !options.json });
-    const result = await executeProgram(program, host, options);
-    if (options.json) writeJson({ output: host.outputText, result });
-    return;
+  switch (command) {
+    case 'run':
+      if (midiPath) throw new Error('run accepts one source path');
+      await executeSource(sourcePath, options);
+      return;
+    case 'speech':
+      if (midiPath) throw new Error('speech accepts one source path');
+      await executeSource(sourcePath, options, { forceSpeech: true });
+      return;
+    case 'art':
+      await runArt(sourcePath, midiPath, options);
+      return;
+    case 'asm':
+      if (midiPath) throw new Error('asm accepts one source path');
+      await printAssembly(sourcePath);
+      return;
+    case 'check':
+      await checkProgram(sourcePath, midiPath, options);
+      return;
+    default:
+      throw new Error(`Unknown command '${command}'`);
   }
-
-  if (command === 'art') {
-    const program = await loadProgram(sourcePath, midiPath);
-    if (program.sourceType !== 'svg-art') throw new Error('art expects a .merz.svg source file');
-    const host = new ConsoleHost({ write: !options.json });
-    const result = await executeProgram(program, host, options);
-    if (options.json) writeJson({ output: host.outputText, score: program.score, result });
-    return;
-  }
-
-  if (command === 'asm') {
-    if (midiPath) throw new Error('asm accepts one source path');
-    const program = await loadProgram(sourcePath);
-    if (program.sourceType === 'svg-art') throw new Error('asm expects Assembly or Merz speech source');
-    writeJson(program);
-    return;
-  }
-
-  if (command === 'check') {
-    const program = await loadProgram(sourcePath, midiPath);
-    const result = {
-      ok: true,
-      source: sourcePath,
-      sourceType: program.sourceType,
-      instructions: program.instructions.length,
-      labels: Object.keys(program.labels).length
-    };
-    if (options.json) writeJson(result);
-    else stdout.write(`OK: ${sourcePath} (${result.sourceType}, ${result.instructions} instructions, ${result.labels} labels)\n`);
-    return;
-  }
-
-  throw new Error(`Unknown command '${command}'`);
 }
 
 try {
@@ -230,7 +256,10 @@ try {
     stderr.write(`merzato: ${error.message}\n`);
     if (process.argv.includes('--debug') && error.stack) stderr.write(`${error.stack}\n`);
   }
-  const sourceError = error instanceof SyntaxError || error.name?.includes('Validation') ||
+
+  const sourceError =
+    error instanceof SyntaxError ||
+    error.name?.includes('Validation') ||
     [
       'UNKNOWN_LABEL',
       'UNKNOWN_ENTRY',
